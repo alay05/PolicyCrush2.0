@@ -5,10 +5,11 @@ from unittest.mock import patch
 from bs4 import BeautifulSoup
 
 from app import app
+from config import Config
 from features.calendar import EventImportError
 from headlines.routes import _workflow_categories
 from headlines.state import ALL_CATEGORIES
-from mailchimp.renderer import render_main_newsletter
+from mailchimp.renderer import render_main_newsletter, render_main_newsletter_sections
 from routes.saved_articles import prepare_article
 
 
@@ -55,11 +56,13 @@ class HeadlineCalendarTests(unittest.TestCase):
         soup = BeautifulSoup(self.client.get('/headlines').data, 'html.parser')
         self.assertEqual(soup.select_one('.headline-children .headline-calendar-button')['data-article-id'], self.hearing['id'])
 
-    def test_import_uses_saved_link_and_preserves_entire_workflow_and_newsletter(self):
+    def test_import_uses_saved_link_and_adds_download_to_newsletter_only_after_success(self):
         parsed = {'title': 'Official title', 'description': self.hearing['url']}
         before_email = render_main_newsletter(_workflow_categories(self.workflow))
         for deduped in (False, True):
-            with self.subTest(deduped=deduped), patch('headlines.routes.event_from_url', return_value=parsed) as extract, patch('headlines.routes.create_event_addevent', return_value={'id': 'event-1', 'deduped': deduped}) as create:
+            with self.client.session_transaction() as state:
+                state['headline_workflow'] = deepcopy(self.workflow)
+            with self.subTest(deduped=deduped), patch('headlines.routes.event_from_url', return_value=parsed) as extract, patch('headlines.routes.create_event_addevent', return_value={'id': 'event-1', 'unique_key': 'abc123', 'deduped': deduped}) as create:
                 response = self.client.post('/headlines/add-to-calendar', json={
                     'id': self.hearing['id'], 'url': 'https://example.com/untrusted-override',
                 })
@@ -67,9 +70,90 @@ class HeadlineCalendarTests(unittest.TestCase):
                 extract.assert_called_once_with(self.hearing['url'])
                 create.assert_called_once_with(parsed)
             with self.client.session_transaction() as state:
-                self.assertEqual(state['headline_workflow'], self.workflow)
+                expected = deepcopy(self.workflow)
+                expected['items'][self.hearing['id']]['calendar_url'] = 'https://www.addevent.com/event/abc123+outlook'
+                self.assertEqual(state['headline_workflow'], expected)
                 self.assertEqual(state['saved_articles'], [self.hearing, self.news])
-                self.assertEqual(render_main_newsletter(_workflow_categories(state['headline_workflow'])), before_email)
+                categories = _workflow_categories(state['headline_workflow'])
+                html, content_hash = render_main_newsletter(categories)
+                self.assertNotEqual(content_hash, before_email[1])
+                for rendered in (html, render_main_newsletter_sections(categories)['body']):
+                    links = BeautifulSoup(rendered, 'html.parser').find_all('a', string='Add to Calendar')
+                    self.assertEqual(len(links), 1)
+                    self.assertEqual(links[0]['href'], expected['items'][self.hearing['id']]['calendar_url'])
+        self.assertNotIn('Add to Calendar', before_email[0])
+
+    def test_existing_local_links_are_upgraded_on_review_without_reimport(self):
+        with self.client.session_transaction() as state:
+            state['headline_workflow']['items'][self.hearing['id']]['calendar_url'] = 'http://127.0.0.1:5000/add-event-pull/ics/evt_old.ics'
+        with patch('headlines.routes.event_download_url', return_value='https://www.addevent.com/event/abc123+outlook') as resolve, patch('headlines.routes.create_event_addevent') as create:
+            self.assertEqual(self.client.get('/headlines').status_code, 200)
+            resolve.assert_called_once_with({'id': 'evt_old'})
+            create.assert_not_called()
+        with self.client.session_transaction() as state:
+            self.assertEqual(state['headline_workflow']['items'][self.hearing['id']]['calendar_url'], 'https://www.addevent.com/event/abc123+outlook')
+
+    def test_draft_upgrades_legacy_link_or_blocks_if_lookup_fails(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails), self.client.session_transaction() as state:
+                state['headline_workflow'] = deepcopy(self.workflow)
+                state['headline_workflow']['items'][self.hearing['id']]['calendar_url'] = 'http://127.0.0.1:5000/add-event-pull/ics/evt_old.ics'
+            with patch('headlines.routes.event_download_url', return_value='https://www.addevent.com/event/abc123+outlook', side_effect=EventImportError('Link unavailable') if fails else None), patch('headlines.routes.MailchimpClient') as client_class:
+                client = client_class.return_value
+                client.create_campaign.return_value = {'id': 'campaign-1'}
+                self.client.post('/headlines/mailchimp')
+                if fails:
+                    client_class.assert_not_called()
+                    review = BeautifulSoup(self.client.get('/headlines').data, 'html.parser')
+                    self.assertFalse(review.select_one('.headline-calendar-button').has_attr('disabled'))
+                else:
+                    body = client.set_campaign_content.call_args.args[1]['body']
+                    self.assertIn('https://www.addevent.com/event/abc123+outlook', body)
+                    self.assertNotIn('127.0.0.1', body)
+                    self.assertNotIn('/add-event-pull/', body)
+
+    def test_download_lookup_failure_preserves_workflow(self):
+        with patch('headlines.routes.event_from_url', return_value={}), patch('headlines.routes.create_event_addevent', return_value={'id': 'event-1'}), patch('headlines.routes.event_download_url', side_effect=EventImportError('Link unavailable')):
+            response = self.client.post('/headlines/add-to-calendar', json={'id': self.hearing['id']})
+        self.assertEqual(response.status_code, 400)
+        with self.client.session_transaction() as state:
+            self.assertEqual(state['headline_workflow'], self.workflow)
+
+    def test_import_marks_existing_mailchimp_draft_stale_and_persists_review_status(self):
+        with patch('headlines.routes.MailchimpClient') as client_class:
+            client = client_class.return_value
+            client.create_campaign.return_value = {'id': 'campaign-1', 'web_id': 123}
+            client.editor_url.return_value = 'https://example.com/editor'
+            client.get_campaign.return_value = {'status': 'save'}
+            self.client.post('/headlines/mailchimp')
+            self.assertNotIn('Add to Calendar', client.set_campaign_content.call_args.args[1]['body'])
+            with patch.object(Config, 'MAILCHIMP_API_KEY', 'configured'):
+                before = BeautifulSoup(self.client.get('/headlines').data, 'html.parser')
+                self.assertTrue(before.select_one('[data-update-draft]').has_attr('hidden'))
+                with patch('headlines.routes.event_from_url', return_value={}), patch('headlines.routes.create_event_addevent', return_value={'id': 'event-1', 'unique_key': 'abc123'}):
+                    self.client.post('/headlines/add-to-calendar', json={'id': self.hearing['id']})
+                after = BeautifulSoup(self.client.get('/headlines').data, 'html.parser')
+                self.assertFalse(after.select_one('[data-update-draft]').has_attr('hidden'))
+                self.assertTrue(after.select_one('.headline-calendar-button').has_attr('disabled'))
+            self.client.post('/headlines/mailchimp')
+            client.set_campaign_content.assert_called_once()
+            self.client.post('/headlines/mailchimp', data={'confirm': '1'})
+            body = client.set_campaign_content.call_args.args[1]['body']
+            self.assertIn('href="https://www.addevent.com/event/abc123+outlook"', body)
+            self.assertEqual(client.set_campaign_content.call_count, 2)
+
+    def test_calendar_link_follows_nested_hearing_and_only_renders_in_calendar(self):
+        workflow = deepcopy(self.workflow)
+        hearing = workflow['items'][self.hearing['id']]
+        hearing['calendar_url'] = 'https://example.com/hearing.ics?a=1&b=2'
+        workflow['parents'] = {self.hearing['id']: self.news['id']}
+        body = render_main_newsletter_sections(_workflow_categories(workflow))['body']
+        soup = BeautifulSoup(body, 'html.parser')
+        self.assertEqual(soup.select_one('li a:last-child')['href'], hearing['calendar_url'])
+        self.assertIn(' - Add to Calendar', soup.select_one('li').get_text())
+        workflow['index']['Medicare'] = workflow['index'].pop('Events')
+        body = render_main_newsletter_sections(_workflow_categories(workflow))['body']
+        self.assertNotIn('Add to Calendar', body)
 
     def test_rejects_non_hearings_missing_ids_and_malformed_payloads(self):
         with patch('headlines.routes.event_from_url') as extract:

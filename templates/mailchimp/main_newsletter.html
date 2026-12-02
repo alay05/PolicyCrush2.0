@@ -278,11 +278,11 @@
                 {% for section in sections %}
                   <h1>{{ section.label }}</h1>
                   {% for article in section["items"] %}
-                    <p>{% if article.event_time %}<strong>{{ article.event_time }}</strong> - {% endif %}{{ article.headline_html }}</p>
+                    <p>{% if article.event_time %}<strong>{{ article.event_time }}</strong> - {% endif %}{{ article.headline_html }}{% if article.calendar_url %} - <a href="{{ article.calendar_url }}" target="_blank" style="color:#0d92da;text-decoration:none;">Add to Calendar</a>{% endif %}</p>
                     {% if article.sub_articles %}
                       <ul style="list-style-type:disc;margin:0 0 16px;padding-left:40px;">
                         {% for child in article.sub_articles %}
-                          <li style="list-style-type:disc;">{% if child.event_time %}<strong>{{ child.event_time }}</strong> - {% endif %}{{ child.headline_html }}</li>
+                          <li style="list-style-type:disc;">{% if child.event_time %}<strong>{{ child.event_time }}</strong> - {% endif %}{{ child.headline_html }}{% if child.calendar_url %} - <a href="{{ child.calendar_url }}" target="_blank" style="color:#0d92da;text-decoration:none;">Add to Calendar</a>{% endif %}</li>
                         {% endfor %}
                       </ul>
                     {% endif %}

@@ -3,7 +3,7 @@ import os
 import re
 from datetime import datetime, timedelta
 from html import escape, unescape
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -18,6 +18,40 @@ EASTERN = ZoneInfo("America/New_York")
 
 class EventImportError(ValueError):
     """A safe, actionable message to display on the import form."""
+
+
+def _public_download_url(event):
+    key = str(event.get("unique_key") or "")
+    if re.fullmatch(r"[a-zA-Z0-9]+", key):
+        return f"https://www.addevent.com/event/{key}+outlook"
+    for field in ("link_long", "landing_page_url", "event_url", "link_short", "url"):
+        try:
+            parts = urlsplit(str(event.get(field) or ""))
+        except ValueError:
+            continue
+        match = re.fullmatch(r"/event/([a-zA-Z0-9]+)(?:\+[a-zA-Z0-9]+)?/?", parts.path)
+        if parts.scheme in {"http", "https"} and parts.hostname in {"addevent.com", "www.addevent.com"} and match:
+            return f"https://www.addevent.com/event/{match[1]}+outlook"
+    return None
+
+
+def event_download_url(event):
+    """Resolve AddEvent's public key; API event IDs are not public event keys."""
+    url = _public_download_url(event)
+    if url:
+        return url
+    try:
+        event_id = str(event["id"])
+        with _api_session() as api:
+            response = api.get(f"{API_BASE}/events/{quote(event_id, safe='')}", timeout=20)
+            response.raise_for_status()
+            result = response.json()
+            url = _public_download_url(result.get("event", result))
+    except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise EventImportError("Could not load the AddEvent download link. Please try again; an existing event will be reused.") from exc
+    if not url:
+        raise EventImportError("AddEvent has not supplied a public download link for this event. Please try again.")
+    return url
 
 
 def _event_source(url):

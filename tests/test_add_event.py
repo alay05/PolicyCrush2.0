@@ -8,7 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 from flask import Flask
 
-from features.calendar import EventImportError, _parse_dt_minute, create_event_addevent, event_from_url
+from features.calendar import EventImportError, _parse_dt_minute, create_event_addevent, event_download_url, event_from_url
 from features.calendar_pull import _shape_event, resolve_calendar_id
 from routes.add_event import add_event
 
@@ -83,6 +83,24 @@ class AddEventWriteTests(unittest.TestCase):
 
     def test_datetime_with_seconds_is_parsed_without_truncation(self):
         self.assertEqual(_parse_dt_minute('2026-11-18 11:00:00'), datetime(2026, 11, 18, 11))
+
+    def test_download_uses_public_key_or_public_link_not_api_id(self):
+        for fields in ({'unique_key': 't4f11h435v8f'}, {'link_long': 'https://www.addevent.com/event/t4f11h435v8f'}, {'event_url': 'https://addevent.com/event/t4f11h435v8f+google/'}):
+            with self.subTest(fields=fields):
+                self.assertEqual(event_download_url({'id': 'evt_private', **fields}), 'https://www.addevent.com/event/t4f11h435v8f+outlook')
+        self.session.get.assert_not_called()
+
+    def test_download_fetches_details_when_creation_only_returns_id(self):
+        self.session.get.return_value = response({'event': {'unique_key': 'abc123'}})
+        self.assertEqual(event_download_url({'id': 'evt_private'}), 'https://www.addevent.com/event/abc123+outlook')
+        self.session.get.assert_called_once_with('https://api.addevent.com/calevent/v2/events/evt_private', timeout=20)
+
+    def test_download_never_falls_back_to_private_id_or_tool_url(self):
+        for payload in ({'id': 'evt_private'}, {'url': 'http://127.0.0.1:5000/event/abc'}, {'link_long': 'https://addevent.com.example.org/event/abc'}):
+            with self.subTest(payload=payload):
+                self.session.get.return_value = response(payload)
+                with self.assertRaises(EventImportError):
+                    event_download_url({'id': 'evt_private'})
 
     def test_creation_specifies_calendar_and_correct_search_parameters(self):
         self.session.get.return_value = response({'events': []})

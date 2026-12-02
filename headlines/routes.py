@@ -1,10 +1,12 @@
 from collections import OrderedDict
 from datetime import datetime
+import re
+from urllib.parse import urlsplit
 
 from flask import Blueprint, current_app, flash, jsonify, redirect, render_template, request, session, url_for
 
 from config import Config
-from features.calendar import EventImportError, create_event_addevent, event_from_url
+from features.calendar import EventImportError, create_event_addevent, event_download_url, event_from_url
 from headlines.generator import HeadlineGenerationError, generate_headline_records
 from headlines.state import ALL_CATEGORIES, get_current_workflow
 from mailchimp.client import MailchimpClient
@@ -13,6 +15,17 @@ from mailchimp.workflow import create_or_update_draft, mailchimp_draft_stale
 
 
 headlines = Blueprint("headlines", __name__, template_folder="templates")
+
+
+def _upgrade_calendar_links(workflow):
+    """Repair links stored by the original app-hosted ICS implementation."""
+    for article in workflow["items"].values():
+        path = urlsplit(article.get("calendar_url") or "").path
+        match = re.fullmatch(r"/add-event-pull/ics/([a-zA-Z0-9_-]+)\.ics", path)
+        if match:
+            article["calendar_url"] = event_download_url({"id": match[1]})
+            session["headline_workflow"] = workflow
+            session.modified = True
 
 
 def _workflow_categories(workflow) -> OrderedDict:
@@ -102,6 +115,10 @@ def review():
     pending_count = len(
         {str(article.get("id")) for article in saved} - set(workflow["items"])
     )
+    try:
+        _upgrade_calendar_links(workflow)
+    except EventImportError as exc:
+        flash(str(exc), "error")
     categories = _workflow_categories(workflow)
     _, content_hash = render_main_newsletter(categories)
     mailchimp_draft = workflow.get("mailchimp_draft") or {}
@@ -128,7 +145,7 @@ def review():
 
 @headlines.post("/add-to-calendar")
 def add_to_calendar():
-    """Import a reviewed hearing without changing newsletter content or draft state."""
+    """Import a reviewed hearing and include its ICS download in the newsletter."""
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or not payload.get("id"):
         return jsonify(ok=False, error="Missing article ID"), 400
@@ -144,11 +161,15 @@ def add_to_calendar():
     try:
         event = event_from_url(article.get("url") or "")
         saved = create_event_addevent(event)
+        calendar_url = event_download_url(saved)
     except EventImportError as exc:
         return jsonify(ok=False, error=str(exc)), 400
     except Exception:
         current_app.logger.exception("Headline review calendar import failed")
         return jsonify(ok=False, error="The event could not be imported. Check the calendar before retrying."), 502
+    article["calendar_url"] = calendar_url
+    session["headline_workflow"] = workflow
+    session.modified = True
     return jsonify(ok=True, deduped=bool(saved.get("deduped")))
 
 
@@ -165,6 +186,11 @@ def mailchimp_draft():
         flash("Generate all pending headlines before creating a Mailchimp draft.", "error")
         return redirect(url_for("headlines.review"))
 
+    try:
+        _upgrade_calendar_links(workflow)
+    except EventImportError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("headlines.review"))
     categories = _workflow_categories(workflow)
     _, content_hash = render_main_newsletter(categories)
     sections = render_main_newsletter_sections(categories)

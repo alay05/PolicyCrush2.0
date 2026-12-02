@@ -47,9 +47,10 @@
                 {% endif %}
               </p>
               {% if calendar_import_url and article.section == 'hearing' %}
+                {% set calendar_added = article.calendar_url and article.calendar_url.startswith('https://www.addevent.com/event/') %}
                 <div class="headline-calendar-action">
-                  <button type="button" class="headline-calendar-button" data-article-id="{{ article.id }}" data-import-url="{{ calendar_import_url }}">Add to Calendar</button>
-                  <span class="headline-calendar-status" role="status" aria-live="polite"></span>
+                  <button type="button" class="headline-calendar-button" data-article-id="{{ article.id }}" data-import-url="{{ calendar_import_url }}" {% if calendar_added %}disabled{% endif %}>{{ 'Added to Calendar' if calendar_added else 'Add to Calendar' }}</button>
+                  <span class="headline-calendar-status" role="status" aria-live="polite">{% if calendar_added %}Calendar download included in newsletter.{% endif %}</span>
                 </div>
               {% endif %}
             </div>
